@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FortiGate IPsec Tunnel Bandwidth</title>
+  <link rel="stylesheet" href="style.css?v=2">
+  <!-- Served locally: CDNs get blocked by Firefox tracking protection
+       and ad blockers, which left the charts broken. -->
+  <script src="vendor/chart.umd.min.js"></script>
+  <script src="vendor/jspdf.umd.min.js"></script>
+  <script src="vendor/jspdf.plugin.autotable.min.js"></script>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>IPsec Tunnel Bandwidth</h1>
+      <div class="sub">
+        <span id="source"></span>
+        <span id="poll-error" class="error hidden"></span>
+      </div>
+    </div>
+    <div class="controls">
+      <label for="device">FortiGate</label>
+      <select id="device"></select>
+      <label for="tunnel">Tunnel</label>
+      <select id="tunnel">
+        <option value="">All tunnels</option>
+      </select>
+      <label for="tz">Timezone</label>
+      <select id="tz"></select>
+      <label for="window">Window</label>
+      <select id="window">
+        <option value="900">15 min</option>
+        <option value="3600" selected>1 hour</option>
+        <option value="21600">6 hours</option>
+        <option value="86400">24 hours</option>
+        <option value="604800">7 days</option>
+      </select>
+      <a id="csv" class="btn" href="/api/report.csv?window=3600">Export CSV</a>
+      <button id="pdf" class="btn">Export PDF</button>
+      <button id="nav-toggle" class="btn secondary">Manage FortiGates</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- ============ Dashboard view ============ -->
+    <div id="view-dashboard">
+      <section class="card">
+        <h2>Report <span id="window-label" class="muted"></span>
+            <span id="coverage" class="muted"></span></h2>
+        <table id="report">
+          <thead>
+            <tr>
+              <th>Tunnel</th>
+              <th>Status</th>
+              <th>Current In / Out</th>
+              <th>Avg In</th>
+              <th>Peak In</th>
+              <th>Avg Out</th>
+              <th>Peak Out</th>
+              <th>Total In / Out</th>
+              <th>Availability</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+        <p class="muted hint" id="table-hint">Click a tunnel to chart its history.</p>
+      </section>
+
+      <div class="chart-grid" id="chart-grid">
+        <section class="card">
+          <h2>Total bandwidth — all tunnels</h2>
+          <div class="chart-wrap"><canvas id="overview-chart"></canvas></div>
+        </section>
+        <section class="card">
+          <h2>Tunnel comparison — avg &amp; peak</h2>
+          <div class="chart-wrap"><canvas id="compare-chart"></canvas></div>
+        </section>
+      </div>
+
+      <section class="card">
+        <h2 id="detail-title">Tunnel detail — select a tunnel above</h2>
+        <div class="chart-wrap"><canvas id="detail-chart"></canvas></div>
+      </section>
+    </div>
+
+    <!-- ============ Settings view ============ -->
+    <div id="view-settings" class="hidden">
+      <section class="card">
+        <h2 id="form-title">Add a FortiGate</h2>
+        <form id="device-form">
+          <input type="hidden" id="f-id">
+          <div class="form-grid">
+            <label>Name
+              <input id="f-name" required placeholder="Branch-NYC FW">
+            </label>
+            <label>Host / IP
+              <input id="f-host" required placeholder="10.0.0.1">
+            </label>
+            <label>SNMP port
+              <input id="f-port" type="number" min="1" max="65535" value="161">
+            </label>
+            <label>SNMP version
+              <select id="f-version">
+                <option value="2c">v2c (community)</option>
+                <option value="3">v3 (user, auth + priv)</option>
+              </select>
+            </label>
+          </div>
+
+          <!-- v2c -->
+          <div class="form-grid" id="v2c-fields">
+            <label>Community
+              <input id="f-community" type="password" autocomplete="off"
+                     placeholder="read-only community string">
+            </label>
+          </div>
+
+          <!-- v3 -->
+          <div class="form-grid hidden" id="v3-fields">
+            <label>Security name (user)
+              <input id="f-sec-name" autocomplete="off" placeholder="snmpuser">
+            </label>
+            <label>Auth protocol
+              <select id="f-auth-protocol">
+                <option value="sha">SHA-1</option>
+                <option value="sha256">SHA-256</option>
+                <option value="sha512">SHA-512</option>
+                <option value="md5">MD5</option>
+                <option value="none">None</option>
+              </select>
+            </label>
+            <label>Auth key
+              <input id="f-auth-key" type="password" autocomplete="off">
+            </label>
+            <label>Priv protocol
+              <select id="f-priv-protocol">
+                <option value="aes">AES-128</option>
+                <option value="aes256">AES-256</option>
+                <option value="des">DES</option>
+                <option value="none">None</option>
+              </select>
+            </label>
+            <label>Priv key
+              <input id="f-priv-key" type="password" autocomplete="off">
+            </label>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn" id="f-save">Add FortiGate</button>
+            <button type="button" class="btn secondary" id="f-test">Test connection</button>
+            <button type="button" class="btn secondary hidden" id="f-cancel">Cancel</button>
+            <span id="form-msg"></span>
+          </div>
+        </form>
+      </section>
+
+      <section class="card">
+        <h2>Configured FortiGates</h2>
+        <table id="devices">
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Host</th>
+              <th>Port</th>
+              <th>SNMP</th>
+              <th>Status</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+        <p class="muted hint">
+          SNMP credentials (community string, auth/priv keys) are stored in the
+          local SQLite database and never sent back to the browser. Leave a
+          secret blank when editing to keep the stored value. Deleting a
+          FortiGate also deletes its collected samples.
+        </p>
+      </section>
+    </div>
+  </main>
+
+  <script src="app.js?v=6"></script>
+</body>
+</html>
