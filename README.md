@@ -23,22 +23,25 @@ cannot carry. Prefer v3 — v2c community strings travel in cleartext.
 
 ## How it works
 
-FortiGates expose cumulative octet counters per IPsec phase-2 selector in
-`FORTINET-FORTIGATE-MIB`'s VPN tunnel table
-(`fgVpnTunTable`, `1.3.6.1.4.1.12356.101.12.2.2.1`):
+FortiGates expose cumulative IPsec octet counters in `FORTINET-FORTIGATE-MIB`,
+but *which* table is populated varies by FortiOS version/model. The client
+walks these in order and uses the first that returns rows:
 
-| Column | Object | Purpose |
+| Table | Entry OID | name / in / out / status columns |
 |---|---|---|
-| `.2` | `fgVpnTunEntPhase1Name` | tunnel name |
-| `.3` | `fgVpnTunEntPhase2Name` | selector name |
-| `.18` | `fgVpnTunEntInOctets` | bytes received (Counter64) |
-| `.19` | `fgVpnTunEntOutOctets` | bytes sent (Counter64) |
-| `.20` | `fgVpnTunEntStatus` | up / down |
+| `fgVpn2TunTable` | `…12.4.2.1` | `.2` / `.24` / `.25` / `.26` (`down(1),up(2)`) |
+| `fgVpnTunTable` | `…12.2.2.1` | `.2` / `.18` / `.19` / `.20` (`up(2)`) |
+| `fgVpn2DialupTable` | `…12.4.1.1` | `.16` / `.14` / `.15` / — |
 
-Each configured FortiGate gets its own poller thread that walks those columns
-every `POLL_INTERVAL` seconds (default 10), joins them by row index, groups
-the selectors by phase-1 name (summing octets; the tunnel is *up* if any
-selector is up), and computes:
+(Full base: `1.3.6.1.4.1.12356.101.12`.) All octet counters are **Counter64**.
+`fgVpn2DialupTable` has **no status column** — it lists only established SAs,
+so a row's presence means *up*, and its name column carries a `_<n>` selector
+suffix that the client strips (`GVILLE_BOULDER_0` → `GVILLE_BOULDER`).
+
+Each configured FortiGate gets its own poller thread that walks the winning
+table every `POLL_INTERVAL` seconds (default 10), joins its columns by row
+index, groups rows by tunnel name (summing octets; up if any row is up), and
+computes:
 
     bandwidth (bps) = (counter_now − counter_previous) × 8 / seconds_elapsed
 
@@ -157,10 +160,14 @@ FortiOS **REST** monitor API (`GET /api/v2/monitor/vpn/ipsec`), not SNMP.
 - **SNMPv1 is not supported.** The octet counters are Counter64, which v1
   cannot carry. v2c works but sends the community string in cleartext;
   prefer v3 with auth + priv.
-- **`fgVpnTunEntStatus` enum.** The client treats `2` as *up*. Fortinet
-  documents the object as "up or down" without publishing the integers, so
-  verify on your build:
-  `snmpwalk -v2c -c <community> <fgt> 1.3.6.1.4.1.12356.101.12.2.2.1.20`
+- **Which table your device uses varies.** Many builds leave the classic
+  `fgVpnTunTable` empty and populate `fgVpn2DialupTable` (established SAs) or
+  `fgVpn2TunTable` instead; the client tries all three. If none has rows,
+  `snmp_probe.py <host> <community>` dumps the whole `fgVpn` subtree so you can
+  see what the box actually exposes.
+- **Status from the dialup table is presence-based.** `fgVpn2DialupTable` has
+  no status column, so tunnels appear only while an SA is established; a
+  down tunnel simply drops out of the table (rather than showing `down`).
 - **VDOMs** are no longer selectable per device — SNMP scoping across VDOMs
   is handled on the FortiGate side, unlike the REST API's `?vdom=` parameter.
 - Rates are averaged over the poll interval, so bursts shorter than

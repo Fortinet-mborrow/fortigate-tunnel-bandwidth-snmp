@@ -1,22 +1,25 @@
 """FortiGate SNMP client for IPsec tunnel statistics.
 
-Walks FORTINET-FORTIGATE-MIB `fgVpnTunTable` (1.3.6.1.4.1.12356.101.12.2.2.1),
-which exposes one row per IPsec phase-2 selector:
+FortiOS exposes IPsec byte counters in several FORTINET-FORTIGATE-MIB tables,
+and which one is populated varies by version/model. This client tries each in
+order and uses the first that returns rows:
 
-    .2  fgVpnTunEntPhase1Name   tunnel name
-    .3  fgVpnTunEntPhase2Name   selector name
-    .18 fgVpnTunEntInOctets     bytes received  (Counter64)
-    .19 fgVpnTunEntOutOctets    bytes sent      (Counter64)
-    .20 fgVpnTunEntStatus       up / down
+  fgVpn2TunTable   1.3.6.1.4.1.12356.101.12.4.2.1
+      .2 Phase1Name  .24 InOctets(C64)  .25 OutOctets(C64)  .26 Status{down1,up2}
+  fgVpnTunTable    1.3.6.1.4.1.12356.101.12.2.2.1   (the classic table)
+      .2 Phase1Name  .18 InOctets(C64)  .19 OutOctets(C64)  .20 Status(up=2)
+  fgVpn2DialupTable 1.3.6.1.4.1.12356.101.12.4.1.1
+      .16 Phase1Name .14 InOctets(C64)  .15 OutOctets(C64)  (no status column —
+      the table lists only established SAs, so a row's presence means "up")
 
-Rows are grouped by phase-1 name and their octet counters summed, so a tunnel
-with several selectors reports one total — the same shape the poller expects:
-{name, status, incoming_bytes, outgoing_bytes}. Counters are cumulative and
-reset when a tunnel flaps; app.py re-baselines on that.
+Rows are grouped by tunnel name and their octet counters summed, so a tunnel
+with several phase-2 selectors reports one total — the shape the poller
+expects: {name, status, incoming_bytes, outgoing_bytes}. Counters are
+cumulative and reset when a tunnel flaps; app.py re-baselines on that.
 
 The octet counters are Counter64, which SNMPv1 cannot carry — use v2c or v3.
-Table row indices are not stable across renegotiation, so columns are joined
-by index within a single collection pass and keyed by name thereafter.
+Row indices are not stable across renegotiation, so columns are joined by index
+within a single collection pass and keyed by name thereafter.
 
 Also provides DemoClient, a simulator so the app runs without a firewall.
 """
@@ -24,6 +27,7 @@ Also provides DemoClient, a simulator so the app runs without a firewall.
 import asyncio
 import math
 import random
+import re
 import time
 
 from pysnmp.hlapi.v3arch.asyncio import (
@@ -46,12 +50,20 @@ from pysnmp.hlapi.v3arch.asyncio import (
     usmNoPrivProtocol,
 )
 
-TUN_ENTRY = "1.3.6.1.4.1.12356.101.12.2.2.1"
-COLUMNS = {"phase1": 2, "phase2": 3, "in": 18, "out": 19, "status": 20}
+# Candidate tunnel tables, tried in order; the first with rows wins. Each maps
+# the column numbers we need. status=None means the table only lists
+# established SAs, so every row counts as up. strip_suffix removes a trailing
+# "_<n>" selector suffix from the name (the dialup table's name carries it).
+VPN_TABLES = [
+    {"label": "fgVpn2TunTable", "entry": "1.3.6.1.4.1.12356.101.12.4.2.1",
+     "name": 2, "in": 24, "out": 25, "status": 26, "up": 2, "strip_suffix": False},
+    {"label": "fgVpnTunTable", "entry": "1.3.6.1.4.1.12356.101.12.2.2.1",
+     "name": 2, "in": 18, "out": 19, "status": 20, "up": 2, "strip_suffix": False},
+    {"label": "fgVpn2DialupTable", "entry": "1.3.6.1.4.1.12356.101.12.4.1.1",
+     "name": 16, "in": 14, "out": 15, "status": None, "up": None, "strip_suffix": True},
+]
 
-# fgVpnTunEntStatus is an integer enum; 2 == up on the builds we've seen.
-# Verify against your FortiOS with: snmpwalk -v2c -c <community> <fgt> 1.3.6.1.4.1.12356.101.12.2.2.1.20
-STATUS_UP = 2
+_SELECTOR_SUFFIX = re.compile(r"_\d+$")
 
 AUTH_PROTOCOLS = {
     "none": usmNoAuthProtocol,
@@ -72,35 +84,39 @@ class SNMPError(Exception):
     pass
 
 
-def _is_up(value):
-    """fgVpnTunEntStatus -> bool. Tolerates ints and textual renderings."""
+def _is_up(value, up_value):
+    """Tunnel status column -> bool. Tolerates ints and textual renderings."""
     if value is None:
         return False
     text = str(value).strip().lower()
     if text in ("up", "down"):
         return text == "up"
     try:
-        return int(value) == STATUS_UP
+        return int(value) == up_value
     except (TypeError, ValueError):
         return False
 
 
-def normalize(columns):
+def normalize(columns, table):
     """Join walked columns (index -> value) into per-tunnel totals.
 
-    Selectors sharing a phase-1 name are summed; the tunnel counts as up if
-    any of its selectors is up — mirroring how FortiOS reports proxyids.
+    Rows sharing a tunnel name are summed; the tunnel is up if any of its rows
+    is up (or, for a status-less table, simply by being present).
     """
+    has_status = table["status"] is not None
     tunnels = {}
-    for index, phase1 in columns["phase1"].items():
-        name = str(phase1)
+    for index, raw_name in columns["name"].items():
+        name = str(raw_name)
+        if table["strip_suffix"]:
+            name = _SELECTOR_SUFFIX.sub("", name)
         tunnel = tunnels.setdefault(name, {
-            "name": name, "status": "down",
+            "name": name,
+            "status": "down" if has_status else "up",
             "incoming_bytes": 0, "outgoing_bytes": 0,
         })
         tunnel["incoming_bytes"] += int(columns["in"].get(index, 0) or 0)
         tunnel["outgoing_bytes"] += int(columns["out"].get(index, 0) or 0)
-        if _is_up(columns["status"].get(index)):
+        if has_status and _is_up(columns["status"].get(index), table["up"]):
             tunnel["status"] = "up"
     return sorted(tunnels.values(), key=lambda t: t["name"])
 
@@ -146,8 +162,8 @@ class SNMPClient:
         # carry the Counter64 octet counters).
         return CommunityData(self.community, mpModel=1)
 
-    async def _walk_column(self, engine, target, column):
-        prefix = f"{TUN_ENTRY}.{column}"
+    async def _walk_column(self, engine, target, entry, column):
+        prefix = f"{entry}.{column}"
         values = {}
         async for err_ind, err_status, err_index, var_binds in bulk_walk_cmd(
             engine, self._auth, target, ContextData(), 0, 25,
@@ -167,15 +183,27 @@ class SNMPClient:
         return values
 
     async def _collect(self):
+        """Walk the candidate tables in order; return (columns, table) for the
+        first one with rows, else ({}, None)."""
         engine = SnmpEngine()
         try:
             target = await UdpTransportTarget.create(
                 (self.host, self.port), timeout=self.timeout, retries=self.retries
             )
-            return {
-                key: await self._walk_column(engine, target, column)
-                for key, column in COLUMNS.items()
-            }
+            for table in VPN_TABLES:
+                names = await self._walk_column(engine, target, table["entry"], table["name"])
+                if not names:
+                    continue
+                columns = {
+                    "name": names,
+                    "in": await self._walk_column(engine, target, table["entry"], table["in"]),
+                    "out": await self._walk_column(engine, target, table["entry"], table["out"]),
+                }
+                if table["status"] is not None:
+                    columns["status"] = await self._walk_column(
+                        engine, target, table["entry"], table["status"])
+                return columns, table
+            return {}, None
         finally:
             try:
                 engine.close_dispatcher()
@@ -185,17 +213,18 @@ class SNMPClient:
     def get_ipsec_tunnels(self):
         """Return a list of {name, status, incoming_bytes, outgoing_bytes}."""
         try:
-            columns = asyncio.run(self._collect())
+            columns, table = asyncio.run(self._collect())
         except SNMPError:
             raise
         except Exception as exc:
             raise SNMPError(f"SNMP query to {self.host}:{self.port} failed: {exc}")
-        if not columns["phase1"]:
+        if table is None:
             raise SNMPError(
-                "No rows in fgVpnTunTable — no IPsec tunnels configured, or "
-                "the credentials lack access to the Fortinet VPN MIB."
+                "No IPsec tunnel rows found in fgVpn2TunTable, fgVpnTunTable or "
+                "fgVpn2DialupTable — no tunnels are established, or the "
+                "credentials/VDOM cannot see the Fortinet VPN MIB."
             )
-        return normalize(columns)
+        return normalize(columns, table)
 
 
 class DemoClient:
